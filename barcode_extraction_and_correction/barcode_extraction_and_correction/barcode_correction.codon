@@ -91,6 +91,102 @@ def read_barcode_whitelist_from_file(
     return bc_whitelist
 
 
+def read_barcode_to_name_mapping_from_file(
+    bc_whitelist_filename: str,
+    bc_length: Static[int],
+    bc_column_idx: int = 1,
+    bc_name_column_idx: int = 0,
+    warning: bool=True
+):
+    """
+    Read whitelisted barcodes and their names from file and create a barcode (as Kmer)
+    to barcode name mapping.
+
+    The keys of the returned dictionary can also be used as barcode whitelist.
+
+    Parameters
+    ----------
+    bc_whitelist_filename
+        Filename with whitelisted barcodes and their names.
+    bc_length
+        Length of barcode.
+    bc_column_idx
+        Column index in which the cell barcode can be found.
+        Default: 1 (second column).
+    bc_name_column_idx
+        Column index in which the cell barcode name can be found.
+        Default: 0 (first column).
+    warning
+        Print warnings.
+
+    Returns
+    -------
+    Dictionary with barcodes as Kmers as keys and barcode names as values.
+    """
+
+    bc_to_name_mapping = Dict[Kmer[bc_length], str]()
+
+    for bc_line in read_line_from_uncompressed_or_gzipped_file(bc_whitelist_filename):
+        bc_line = bc_line.strip()
+        if len(bc_line) == 0 or bc_line[0] == "#":
+            # Skip empty lines and lines that start with a comment.
+            continue
+
+        columns = bc_line.split("\t")
+
+        if len(columns) <= bc_column_idx or len(columns) <= bc_name_column_idx:
+            print(
+                f"Error: Barcode file does not have column {bc_column_idx + 1} or " +
+                f"column {bc_name_column_idx + 1}",
+                file=sys.stderr
+            )
+            continue
+
+        bc_str = columns[bc_column_idx]
+        bc_name = columns[bc_name_column_idx]
+
+        bc_length_current_line = len(bc_str)
+
+        if bc_length_current_line == 0 or bc_str[0] == "#":
+            # Skip empty barcodes and barcodes that start with a comment.
+            continue
+
+        if bc_length != bc_length_current_line:
+            # Skip barcodes if they have a different length than the Kmer length.
+            if warning:
+                print(
+                    f'Warning: Barcode "{bc_str}" is skipped (barcode length of ' +
+                    f"{bc_length_current_line} instead of requested {bc_length}).",
+                    file=sys.stderr
+                )
+            continue
+
+        if "N" in bc_str:
+            # Skip barcodes if they have an N.
+            if warning:
+                print(
+                    f'Warning: Barcode "{bc_str}" is skipped as it contains an "N".',
+                    file=sys.stderr
+                )
+            continue
+
+        bc = Kmer[bc_length](seq(bc_str))
+
+        if bc in bc_to_name_mapping:
+            # Keep first barcode name if the same barcode is found multiple times.
+            if warning:
+                print(
+                    f'Warning: Barcode "{bc_str}" with name "{bc_name}" is skipped as ' +
+                    f'it was already found with name "{bc_to_name_mapping[bc]}".',
+                    file=sys.stderr
+                )
+            continue
+
+        bc_to_name_mapping[bc] = bc_name
+
+    return bc_to_name_mapping
+
+
 def read_barcode_whitelist_from_file_as_list(
     bc_whitelist_filename: str,
     bc_column_idx: int = 0,
