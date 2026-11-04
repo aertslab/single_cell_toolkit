@@ -93,6 +93,16 @@ struct Cli {
     )]
     ignore_mate_mapping_quality: bool,
     #[arg(
+        long = "split_by_strand",
+        required = false,
+        help = "Split each cluster BAM file further in a positive and negative strand BAM file.",
+        long_help = "Split each cluster BAM file further in a positive and negative strand BAM file:\n\
+        \u{20} - \"<output_prefix><cluster>.pos.bam\": reads aligned to the positive (forward) strand.\n\
+        \u{20} - \"<output_prefix><cluster>.neg.bam\": reads aligned to the negative (reverse) strand.\n\
+        Strand is determined per read by its own orientation (SAM flag 0x10)."
+    )]
+    split_by_strand: bool,
+    #[arg(
         short = 'd',
         long = "tag",
         required = false,
@@ -260,10 +270,62 @@ struct BamFileToBamIndexedReaderMapping {
     bam_to_reader: HashMap<BamFilename, IndexedReader>,
 }
 
+/// Record buffers for each output cluster BAM file.
+///
+/// When splitting by strand, each cluster has 2 consecutive buffers: one for
+/// positive strand reads followed by one for negative strand reads, matching
+/// the order of [`PerClusterRecords::cluster_bam_suffixes`].
+struct PerClusterRecords {
+    records: Vec<Vec<Record>>,
+    split_by_strand: bool,
+}
+
+impl PerClusterRecords {
+    fn new(cluster_count: usize, split_by_strand: bool) -> Self {
+        Self {
+            records: (0..cluster_count * Self::cluster_bam_suffixes(split_by_strand).len())
+                .map(|_| Vec::new())
+                .collect(),
+            split_by_strand,
+        }
+    }
+
+    /// Output BAM filename suffixes for each cluster, in the same order as the
+    /// per cluster buffers.
+    fn cluster_bam_suffixes(split_by_strand: bool) -> &'static [&'static str] {
+        if split_by_strand {
+            &[".pos.bam", ".neg.bam"]
+        } else {
+            &[".bam"]
+        }
+    }
+
+    /// Add record to the buffer of the specified cluster (and the strand of the
+    /// record, when splitting by strand).
+    fn push(&mut self, cluster_id: ClusterId, record: Record) {
+        let index = if self.split_by_strand {
+            cluster_id.id * 2 + usize::from(record.is_reverse())
+        } else {
+            cluster_id.id
+        };
+        self.records[index].push(record);
+    }
+
+    fn clear(&mut self) {
+        for records in &mut self.records {
+            records.clear();
+        }
+    }
+
+    fn iter_mut(&mut self) -> std::slice::IterMut<'_, Vec<Record>> {
+        self.records.iter_mut()
+    }
+}
+
 struct BamInput {
     sample: Sample,
     reader: IndexedReader,
-    per_cluster_records: Vec<Vec<Record>>,
+    per_cluster_records: PerClusterRecords,
 }
 
 struct ClusterOutput {
@@ -551,6 +613,7 @@ fn split_bams_per_cluster(
     chromosomes: &Option<Vec<String>>,
     fragment_reads_only: bool,
     ignore_mate_mapping_quality: bool,
+    split_by_strand: bool,
     cb_tag: &CellBarcodeTag,
     threads: usize,
     chunk_size: u64,
@@ -562,8 +625,10 @@ fn split_bams_per_cluster(
         .context("failed to create Rayon thread pool")?;
 
     let mut bam_file_to_bam_indexed_reader_mapping = BamFileToBamIndexedReaderMapping::default();
-    let mut cluster_outputs =
-        Vec::with_capacity(cluster_to_samples_mapping.cluster_to_samples.len());
+    let cluster_bam_suffixes = PerClusterRecords::cluster_bam_suffixes(split_by_strand);
+    let cluster_count = cluster_to_samples_mapping.cluster_to_samples.len();
+
+    let mut cluster_outputs = Vec::with_capacity(cluster_count * cluster_bam_suffixes.len());
 
     let mut merged_header_view: Option<HeaderView> = None;
 
@@ -672,21 +737,25 @@ fn split_bams_per_cluster(
 
         let merged_header = Header::from_template(&HeaderView::from_bytes(&merged_header));
 
-        // Create per cluster BAM file writer.
-        let mut cluster_bam_path = PathBuf::from(output_prefix);
-        cluster_bam_path
-            .as_mut_os_string()
-            .push(format!("{}.bam", cluster.as_str()));
+        // Create per cluster (and optionally per strand) BAM file writer(s).
+        for cluster_bam_suffix in cluster_bam_suffixes {
+            let mut cluster_bam_path = PathBuf::from(output_prefix);
+            cluster_bam_path.as_mut_os_string().push(format!(
+                "{}{}",
+                cluster.as_str(),
+                cluster_bam_suffix
+            ));
 
-        let mut cluster_bam_writer =
-            Writer::from_path(&cluster_bam_path, &merged_header, Format::Bam)?;
+            let mut cluster_bam_writer =
+                Writer::from_path(&cluster_bam_path, &merged_header, Format::Bam)?;
 
-        cluster_bam_writer.set_compression_level(CompressionLevel::Fastest)?;
-        cluster_outputs.push(ClusterOutput {
-            cluster: cluster.clone(),
-            writer: cluster_bam_writer,
-            records: Vec::new(),
-        });
+            cluster_bam_writer.set_compression_level(CompressionLevel::Fastest)?;
+            cluster_outputs.push(ClusterOutput {
+                cluster: cluster.clone(),
+                writer: cluster_bam_writer,
+                records: Vec::new(),
+            });
+        }
 
         // Store merged header view for first cluster for later use to get chromosome names and lengths.
         if merged_header_view.is_none() {
@@ -704,14 +773,10 @@ fn split_bams_per_cluster(
             bam_file_to_bam_indexed_reader_mapping
                 .bam_to_reader
                 .remove(bam_filename)
-                .map(|reader| {
-                    BamInput {
-                        sample: sample.clone(),
-                        reader,
-                        per_cluster_records: (0..cluster_outputs.len())
-                            .map(|_| Vec::new())
-                            .collect(),
-                    }
+                .map(|reader| BamInput {
+                    sample: sample.clone(),
+                    reader,
+                    per_cluster_records: PerClusterRecords::new(cluster_count, split_by_strand),
                 })
         })
         .collect::<Vec<_>>();
@@ -755,9 +820,7 @@ fn split_bams_per_cluster(
                             .get(&bam_input.sample)
                             .unwrap();
 
-                    for per_cluster_records in &mut bam_input.per_cluster_records {
-                        per_cluster_records.clear();
-                    }
+                    bam_input.per_cluster_records.clear();
 
                     // Filter reads of current chunk and collect them by output cluster.
                     for r in indexed_input_bam.records() {
@@ -795,8 +858,7 @@ fn split_bams_per_cluster(
                                             cb_tag.as_bytes(),
                                             Aux::String(only.cell_barcode_output.as_str()),
                                         )?;
-                                        bam_input.per_cluster_records[only.cluster_id.id]
-                                            .push(record);
+                                        bam_input.per_cluster_records.push(only.cluster_id, record);
                                     }
 
                                     [first, middle @ .., last] => {
@@ -806,8 +868,9 @@ fn split_bams_per_cluster(
                                         )?;
                                         let mut prev_output = &first.cell_barcode_output;
 
-                                        bam_input.per_cluster_records[first.cluster_id.id]
-                                            .push(record.clone());
+                                        bam_input
+                                            .per_cluster_records
+                                            .push(first.cluster_id, record.clone());
 
                                         for entry in middle {
                                             if entry.cell_barcode_output != *prev_output {
@@ -817,8 +880,9 @@ fn split_bams_per_cluster(
                                                 )?;
                                                 prev_output = &entry.cell_barcode_output;
                                             }
-                                            bam_input.per_cluster_records[entry.cluster_id.id]
-                                                .push(record.clone());
+                                            bam_input
+                                                .per_cluster_records
+                                                .push(entry.cluster_id, record.clone());
                                         }
 
                                         if last.cell_barcode_output != *prev_output {
@@ -827,8 +891,7 @@ fn split_bams_per_cluster(
                                                 Aux::String(last.cell_barcode_output.as_str()),
                                             )?;
                                         }
-                                        bam_input.per_cluster_records[last.cluster_id.id]
-                                            .push(record);
+                                        bam_input.per_cluster_records.push(last.cluster_id, record);
                                     }
                                 }
                             }
@@ -844,7 +907,7 @@ fn split_bams_per_cluster(
                 for bam_input in &mut bam_inputs {
                     for (cluster_output, bam_cluster_records) in cluster_outputs
                         .iter_mut()
-                        .zip(&mut bam_input.per_cluster_records)
+                        .zip(bam_input.per_cluster_records.iter_mut())
                     {
                         cluster_output.records.append(bam_cluster_records);
                     }
@@ -909,6 +972,7 @@ fn main() -> Result<()> {
         &cli.chromosomes,
         cli.fragment_reads_only,
         cli.ignore_mate_mapping_quality,
+        cli.split_by_strand,
         &cli.cb_tag,
         cli.threads,
         cli.chunk_size,
