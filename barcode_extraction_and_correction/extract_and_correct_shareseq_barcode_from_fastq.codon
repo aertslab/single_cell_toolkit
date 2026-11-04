@@ -1,0 +1,365 @@
+import bio
+import sys
+
+from bio.kmer import Kmer
+from barcode_extraction_and_correction.barcode_correction import (
+    correct_bc_by_qual_order_with_whitelist_or_correct_bc_with_Ns_with_whitelist,
+    read_barcode_to_name_mapping_from_file,
+    read_barcode_whitelist_from_file
+)
+from barcode_extraction_and_correction.utils import get_seq_and_qual_barcode_read
+
+
+# Minimum percentage of barcodes that should be found before returning with an error.
+min_frac_bcs_to_find_default = 0.5
+
+# Maximum fraction of mismatches allowed between each spacer sequence in the read and
+# the expected spacer sequence (Ns in the read are not counted as mismatches).
+max_spacer_mismatches_frac_default = 0.25
+
+# SHARE-seq (ATAC or RNA) index 1 read layout (99bp):
+#   - spacer 1 (15bp):        TCGGACGATCATGGG
+#   - barcode part 1 (8bp)
+#   - spacer 2 (30bp):        CAAGTATGCAGCGCGCTCAAGCACGTGGAT
+#   - barcode part 2 (8bp)
+#   - spacer 3 (30bp):        AGTCGTACGCCGATGCGAAACATCGGCCAC
+#   - barcode part 3 (8bp)
+shareseq_spacer1 = "TCGGACGATCATGGG"
+shareseq_spacer2 = "CAAGTATGCAGCGCGCTCAAGCACGTGGAT"
+shareseq_spacer3 = "AGTCGTACGCCGATGCGAAACATCGGCCAC"
+
+shareseq_partial_bc_length: Static[int] = 8
+shareseq_full_bc_length: Static[int] = 24
+
+# Start positions (0-based) of spacers and partial barcodes in index 1 read.
+shareseq_spacer1_start = 0
+shareseq_bc1_start = shareseq_spacer1_start + len(shareseq_spacer1)
+shareseq_spacer2_start = shareseq_bc1_start + shareseq_partial_bc_length
+shareseq_bc2_start = shareseq_spacer2_start + len(shareseq_spacer2)
+shareseq_spacer3_start = shareseq_bc2_start + shareseq_partial_bc_length
+shareseq_bc3_start = shareseq_spacer3_start + len(shareseq_spacer3)
+shareseq_bc_read_length = shareseq_bc3_start + shareseq_partial_bc_length
+
+
+def spacer_mismatches(read_spacer_seq: str, expected_spacer_seq: str) -> int:
+    """
+    Count number of mismatches between spacer sequence in the read and expected
+    spacer sequence. Ns in the read are not counted as mismatches.
+    """
+    mismatches = 0
+
+    for read_base, expected_base in zip(read_spacer_seq, expected_spacer_seq):
+        if read_base != expected_base and read_base != "N":
+            mismatches += 1
+
+    return mismatches
+
+
+def extract_and_correct_shareseq_barcode_from_fastq(
+    shareseq_full_bc_to_name_mapping: Dict[Kmer[24], str],
+    shareseq_partial_bc_whitelists: list[set[Kmer[8]]],
+    fastq_with_raw_bc_filename: str,
+    corrected_bc_filename: str,
+    corrected_bc_stats_tsv_filename: str,
+    bc_suffix: str = "1",
+    max_hamming_dist: int = 1,
+    min_frac_bcs_to_find: float = min_frac_bcs_to_find_default,
+    max_spacer_mismatches_frac: float = max_spacer_mismatches_frac_default,
+):
+    """
+    Read SHARE-seq (ATAC or RNA) index 1 FASTQ file with read name and SHARE-seq partial
+    barcodes separated by spacers and get SHARE-seq barcode sequences and qualities
+    and corrected barcode names (if the spacers match closely enough and the full
+    barcode matches the full barcode whitelist exactly or the partial barcodes match
+    the partial barcode whitelists (exactly or with max max_hamming_dist mismatches)).
+
+    Parameters
+    ----------
+    shareseq_full_bc_to_name_mapping:
+        SHARE-seq full barcode (24bp) to barcode name mapping (keys are also used as
+        full barcode whitelist).
+    shareseq_partial_bc_whitelists:
+        List of 3 SHARE-seq partial barcode whitelists (3 x 8 bp).
+    fastq_with_raw_bc_filename:
+        Input FASTQ file with raw barcode reads.
+    corrected_bc_filename:
+        Output file with read name and raw SHARE-seq barcode sequences and qualities
+        and corrected barcode names.
+    corrected_bc_stats_tsv_filename:
+        File with barcode correction statistics.
+    bc_suffix:
+        Barcode suffix to append to corrected barcode names. Default: "1".
+    max_hamming_dist:
+        Maximum hamming distance allowed for each partial barcode to consider it
+        a match with the whitelist. Default: 1.
+    min_frac_bcs_to_find:
+        Required minimum fraction of barcode reads that need to contain a barcode.
+        Default: 0.5.
+    max_spacer_mismatches_frac:
+        Maximum fraction of mismatches allowed between each spacer in the read and
+        the expected spacer sequence (Ns are not counted as mismatches).
+        Default: 0.25.
+
+    Returns
+    -------
+    enough_bcs_found, frac_bcs_found
+
+    """
+    if max_hamming_dist > 3 or max_hamming_dist < 0:
+        raise ValueError("Only hamming distances 0, 1, 2 and 3 are supported.")
+
+    # Maximum number of mismatches allowed for each spacer.
+    spacers_with_max_mismatches = [
+        (shareseq_spacer1_start, shareseq_spacer1, int(len(shareseq_spacer1) * max_spacer_mismatches_frac)),
+        (shareseq_spacer2_start, shareseq_spacer2, int(len(shareseq_spacer2) * max_spacer_mismatches_frac)),
+        (shareseq_spacer3_start, shareseq_spacer3, int(len(shareseq_spacer3) * max_spacer_mismatches_frac)),
+    ]
+
+    # Store number of reads in FASTQ file.
+    total_reads = 0
+
+    # Store number of reads for which the spacers did not match closely enough.
+    reads_with_unmatched_spacers = 0
+
+    # Store number of reads which have a SHARE-seq barcode with a hamming distance of
+    # 0, 1, 2 or 3 to the SHARE-seq barcodes whitelist.
+    # As there are 3 subbarcodes, 9 mismatches in the theoretical maximum when hamming
+    # distance of 3 is selected.
+    shareseq_bc_mismatches_stats = [0 , 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+    if corrected_bc_filename == "-":
+        corrected_bc_filename = "/dev/stdout"
+
+    with open(corrected_bc_filename, "w") as corrected_bc_fh:
+        for record in bio.FASTQ(fastq_with_raw_bc_filename, gzip=True, validate=False, copy=True):
+            total_reads += 1
+
+            # Get SHARE-seq sequence and associated quality from FASTQ record
+            # (index 1 reads never need to be reverse complemented).
+            (shareseq_bc_with_spacers_seq,
+             shareseq_bc_with_spacers_qual,
+             _is_bc_rev,
+             ) = get_seq_and_qual_barcode_read(
+                fastq_record=record,
+                seq_start=0,
+                seq_end=shareseq_bc_read_length,
+                auto_rev_comp=False,
+            )
+
+            shareseq_bc_with_spacers_seq_str = str(shareseq_bc_with_spacers_seq)
+
+            # Get partial SHARE-seq barcode sequence and quality for BC1, BC2 and BC3.
+            shareseq_partial_bcs_seq = [
+                shareseq_bc_with_spacers_seq[bc_start:bc_start + shareseq_partial_bc_length]
+                for bc_start in (shareseq_bc1_start, shareseq_bc2_start, shareseq_bc3_start)
+            ]
+            shareseq_partial_bcs_qual = [
+                shareseq_bc_with_spacers_qual[bc_start:bc_start + shareseq_partial_bc_length]
+                for bc_start in (shareseq_bc1_start, shareseq_bc2_start, shareseq_bc3_start)
+            ]
+
+            # Extract SHARE-seq barcode sequence and quality without spacers.
+            shareseq_bc_seq = (
+                str(shareseq_partial_bcs_seq[0]) +
+                str(shareseq_partial_bcs_seq[1]) +
+                str(shareseq_partial_bcs_seq[2])
+            )
+            shareseq_bc_qual = (
+                shareseq_partial_bcs_qual[0] +
+                shareseq_partial_bcs_qual[1] +
+                shareseq_partial_bcs_qual[2]
+            )
+
+            # Check if all spacers match closely enough with the expected spacer sequences.
+            spacers_match = True
+
+            for spacer_start, spacer_seq, max_spacer_mismatches in spacers_with_max_mismatches:
+                if spacer_mismatches(
+                    shareseq_bc_with_spacers_seq_str[spacer_start:spacer_start + len(spacer_seq)],
+                    spacer_seq,
+                ) > max_spacer_mismatches:
+                    spacers_match = False
+                    break
+
+            corrected_shareseq_bc_name = ""
+            corrected_shareseq_bc_hamming_dist = 0
+
+            if not spacers_match:
+                reads_with_unmatched_spacers += 1
+            else:
+                # Check if the full barcode matches the full barcode whitelist exactly.
+                corrected_shareseq_bc = correct_bc_by_qual_order_with_whitelist_or_correct_bc_with_Ns_with_whitelist(
+                    bc_whitelist=shareseq_full_bc_to_name_mapping,
+                    bc_length=shareseq_full_bc_length,
+                    bc_seq=bio.seq(shareseq_bc_seq),
+                    bc_qual=shareseq_bc_qual,
+                    max_hamming_dist=0,
+                )
+
+                if corrected_shareseq_bc:
+                    corrected_shareseq_bc_seq_str = corrected_shareseq_bc.corrected_bc
+                else:
+                    # Correct each partial barcode separately.
+                    corrected_shareseq_bc_seq_str = ""
+
+                    for shareseq_partial_bc_whitelist, shareseq_partial_bc_seq, shareseq_partial_bc_qual in zip(
+                        shareseq_partial_bc_whitelists, shareseq_partial_bcs_seq, shareseq_partial_bcs_qual
+                    ):
+                        corrected_shareseq_partial_bc = correct_bc_by_qual_order_with_whitelist_or_correct_bc_with_Ns_with_whitelist(
+                            bc_whitelist=shareseq_partial_bc_whitelist,
+                            bc_length=shareseq_partial_bc_length,
+                            bc_seq=shareseq_partial_bc_seq,
+                            bc_qual=shareseq_partial_bc_qual,
+                            max_hamming_dist=max_hamming_dist,
+                        )
+
+                        if not corrected_shareseq_partial_bc:
+                            corrected_shareseq_bc_seq_str = ""
+                            break
+                        else:
+                            corrected_shareseq_bc_seq_str += corrected_shareseq_partial_bc.corrected_bc
+                            corrected_shareseq_bc_hamming_dist += corrected_shareseq_partial_bc.hamming_dist
+
+                if corrected_shareseq_bc_seq_str:
+                    # Get barcode name for corrected full barcode (only set when the
+                    # combination of partial barcodes is in the full barcode whitelist).
+                    corrected_shareseq_bc_name = shareseq_full_bc_to_name_mapping.get(
+                        Kmer[shareseq_full_bc_length](bio.seq(corrected_shareseq_bc_seq_str)),
+                        "",
+                    )
+
+            correctable_shareseq_bc = corrected_shareseq_bc_name != ""
+
+            if correctable_shareseq_bc:
+                shareseq_bc_mismatches_stats[corrected_shareseq_bc_hamming_dist] += 1
+
+                # Write original FASTQ record name and raw cell barcode, raw cell
+                # barcode quality and corrected cell barcode.
+                corrected_bc_fh.write(
+                    f"@{record.name} " +
+                    f"CR:Z:{shareseq_bc_seq}\t" +
+                    f"CY:Z:{shareseq_bc_qual}\t" +
+                    f"CB:Z:{corrected_shareseq_bc_name}" +
+                    f"{'-' + bc_suffix if bc_suffix else ''}\n"
+                )
+            else:
+                # Write original FASTQ record name and raw cell barcode and raw cell
+                # barcode quality.
+                corrected_bc_fh.write(
+                    f"@{record.name} " +
+                    f"CR:Z:{shareseq_bc_seq}\t" +
+                    f"CY:Z:{shareseq_bc_qual}\n"
+                )
+
+    # Calculate number of total SHARE-seq barcodes found.
+    shareseq_bc_reads = sum(shareseq_bc_mismatches_stats)
+
+    reads_without_shareseq_bc = total_reads - shareseq_bc_reads
+
+    with open(corrected_bc_stats_tsv_filename, 'w') as corrected_bc_stats_tsv_fh:
+        corrected_bc_stats_tsv_fh.write(
+            f"reads\t{total_reads}\t100.00%\n" +
+            f"shareseq_bc_reads\t{shareseq_bc_reads}\t" +
+            f"{(shareseq_bc_reads / total_reads * 100.0)}%\n" +
+            f"reads_without_shareseq_bc\t{reads_without_shareseq_bc}\t" +
+            f"{(reads_without_shareseq_bc / total_reads * 100.0)}%\n" +
+            f"reads_with_unmatched_spacers\t{reads_with_unmatched_spacers}\t" +
+            f"{(reads_with_unmatched_spacers / total_reads * 100.0)}%\n"
+        )
+
+        # Only print hamming distance mismatches stats as long as the remaining
+        # hamming distance mismatches stats are not all zero.
+        max_hamming_dist_stats = 9
+        for shareseq_bc_mismatches_stats_x in shareseq_bc_mismatches_stats[::-1]:
+            if shareseq_bc_mismatches_stats_x == 0:
+                max_hamming_dist_stats -= 1
+            else:
+               break
+
+        for i in range(0, max_hamming_dist_stats + 1):
+            corrected_bc_stats_tsv_fh.write(
+                f"shareseq_bc_reads_with_{i}_mismatches\t" +
+                f"{shareseq_bc_mismatches_stats[i]}\t" +
+                f"{(shareseq_bc_mismatches_stats[i] / total_reads * 100.0)}%\n"
+            )
+
+        corrected_bc_stats_tsv_fh.write("\n")
+
+    # Calculate fraction of reads which have a SHARE-seq barcode.
+    frac_bcs_found = shareseq_bc_reads / total_reads
+
+    # Are there enough reads that have a SHARE-seq barcode.
+    enough_bcs_found = (frac_bcs_found >= min_frac_bcs_to_find)
+
+    return enough_bcs_found, frac_bcs_found
+
+
+def main():
+    if len(sys.argv) < 7:
+        print(
+            f"Usage: codon run -plugin seq -release {sys.argv[0]} " +
+            "shareseq_bc_whitelist_filename fastq_with_raw_bc_file corrected_bc_file " +
+            "corrected_bc_stats_file bc_suffix max_mismatches [min_frac_bcs_to_find] " +
+            "[max_spacer_mismatches_frac]",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    else:
+        shareseq_bc_whitelist_filename = sys.argv[1]
+        fastq_with_raw_bc_filename = sys.argv[2]
+        corrected_bc_filename = sys.argv[3]
+        corrected_bc_stats_tsv_filename = sys.argv[4]
+        bc_suffix = sys.argv[5]
+        max_mismatches = int(sys.argv[6])
+        min_frac_bcs_to_find = float(sys.argv[7]) if len(sys.argv) >= 8 else min_frac_bcs_to_find_default
+        max_spacer_mismatches_frac = float(sys.argv[8]) if len(sys.argv) >= 9 else max_spacer_mismatches_frac_default
+
+        # Read full SHARE-seq whitelisted barcodes (column 2) and barcode names
+        # (column 1) from file and create a barcode (as Kmer) to barcode name mapping.
+        shareseq_full_bc_to_name_mapping = read_barcode_to_name_mapping_from_file(
+            bc_whitelist_filename=shareseq_bc_whitelist_filename,
+            bc_length=shareseq_full_bc_length,
+            bc_column_idx=1,
+            bc_name_column_idx=0,
+            warning=True,
+        )
+
+        # Read partial SHARE-seq whitelisted barcodes from file (column 3, 4 and 5)
+        # and convert to a set of Kmers.
+        shareseq_partial_bc_whitelists = []
+        for bc_column_idx in [2, 3, 4]:
+            shareseq_partial_bc_whitelists.append(
+                read_barcode_whitelist_from_file(
+                    bc_whitelist_filename=shareseq_bc_whitelist_filename,
+                    bc_length=shareseq_partial_bc_length,
+                    bc_column_idx=bc_column_idx,
+                    warning=True,
+                )
+            )
+
+        # Read FASTQ with barcodes and write a FASTQ with corrected barcodes for barcodes
+        # that match the whitelist closely enough, else write the original barcodes.
+        enough_bcs_found, frac_bcs_found = extract_and_correct_shareseq_barcode_from_fastq(
+            shareseq_full_bc_to_name_mapping=shareseq_full_bc_to_name_mapping,
+            shareseq_partial_bc_whitelists=shareseq_partial_bc_whitelists,
+            fastq_with_raw_bc_filename=fastq_with_raw_bc_filename,
+            corrected_bc_filename=corrected_bc_filename,
+            corrected_bc_stats_tsv_filename=corrected_bc_stats_tsv_filename,
+            bc_suffix=bc_suffix,
+            max_hamming_dist=max_mismatches,
+            min_frac_bcs_to_find=min_frac_bcs_to_find,
+            max_spacer_mismatches_frac=max_spacer_mismatches_frac,
+        )
+
+        if not enough_bcs_found:
+            print(
+                f"Warning: Only {frac_bcs_found * 100.00}% of the reads have a barcode.",
+                "         Check if you provided the correct SHARE-seq barcode whitelist file.\n",
+                sep="\n",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
