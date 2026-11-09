@@ -103,34 +103,62 @@ extract_and_correct_shareseq_barcode_from_fastq () {
     fi
 
 
-    local first_barcode='';
+    local first_line='';
 
-    # Read first barcode line from barcode whitelist file.
+    # Read first line from barcode whitelist file.
     if [ "${shareseq_bc_whitelist_filename%.gz}" == "${shareseq_bc_whitelist_filename}" ] ; then
         # Uncompressed file.
-        read -r first_barcode < "${shareseq_bc_whitelist_filename}";
+        read -r first_line < "${shareseq_bc_whitelist_filename}";
     else
         # Unset pipefail.
         set +o pipefail
 
         # Gzip compressed file.
-        first_barcode=$(gzip -c -d "${shareseq_bc_whitelist_filename}" | head -n 1);
+        first_line=$(gzip -c -d "${shareseq_bc_whitelist_filename}" | head -n 1);
 
         # Set pipefail.
         set -o pipefail
     fi
 
-    # Get full barcode (column 2) of the first line.
-    first_barcode=$(printf '%s' "${first_barcode}" | cut -f 2);
+    # Split first line in columns:
+    #   1) barcode name, 2) full barcode (24bp), 3) barcode part 1 (8bp),
+    #   4) barcode part 2 (8bp) and 5) barcode part 3 (8bp).
+    local -a columns;
+    IFS=$'\t' read -r -a columns <<< "${first_line}";
 
-    # Get length of first barcode.
-    local -i bc_length="${#first_barcode}";
-
-    # Check if the first barcode is not empty and only contains ACGT and no other characters.
-    if [[ ${bc_length} -eq 0 || "${first_barcode}" != "${first_barcode//[^ACGT]/}" ]] ; then
-        printf 'Error: The first line of "%s" does not contain a valid barcode.\n' "${shareseq_bc_whitelist_filename}";
+    if [ ${#columns[@]} -lt 5 ] ; then
+        printf 'Error: The first line of "%s" does not contain 5 columns.\n' "${shareseq_bc_whitelist_filename}" >&2;
         return 1;
     fi
+
+    local -i column_idx;
+    local -i expected_bc_length;
+    local barcode='';
+
+    # Check if the full barcode (column 2) is 24bp and the barcode parts (column 3, 4
+    # and 5) are 8bp and only contain ACGT and no other characters.
+    for column_idx in 1 2 3 4 ; do
+        case "${column_idx}" in
+            1)
+                # Full barcode.
+                expected_bc_length=24;;
+            *)
+                # Barcode parts.
+                expected_bc_length=8;;
+        esac
+
+        barcode="${columns[${column_idx}]}";
+
+        if [[ ${#barcode} -ne ${expected_bc_length} || "${barcode}" != "${barcode//[^ACGT]/}" ]] ; then
+            printf 'Error: Column %d of the first line of "%s" does not contain a valid %dbp barcode: "%s".\n' \
+                $((column_idx + 1)) \
+                "${shareseq_bc_whitelist_filename}" \
+                ${expected_bc_length} \
+                "${barcode}" \
+                >&2;
+            return 1;
+        fi
+    done
 
     # Get script dir.
     local script_dir="$(cd $(dirname "${BASH_SOURCE}") && pwd)";
