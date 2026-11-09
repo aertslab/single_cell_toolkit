@@ -1,512 +1,166 @@
 # Single Cell Toolkit
 
+Collection of scripts and tools for processing single cell (scATAC-seq, scRNA-seq
+and multiome) sequencing data: barcode extraction and correction for various
+single cell technologies, FASTQ manipulation, BAM processing, fragment file
+generation and quality control.
 
-## barcode_10x_scatac_fastqs
-
-
-### Usage
-
-```bash
-$ ./barcode_10x_scatac_fastqs.sh 
-
-Usage:
-    barcode_10x_scatac_fastqs \
-        fastq_R1 \
-        fastq_R2 \
-        fastq_R3 \
-        fastq_output_prefix \
-        <interleaved [true|false]> \
-        <add_barcode_in_comment [true|false]> \
-        <barcode_tags_or_separator> \
-        <compress_fastq_cmd [bgzip|pigz|gzip|stdout|-|uncompressed]> \
-
-Purpose: Barcode 10x scATAC FASTQ files by adding the cell barcode from R2 to each
-         read in R1 and R3, as a comment or in front of the original read name.
-
-Parameters:
-  - fastq_R1:   FASTQ R1 filename (uncompressed or gzipped).
-  - fastq_R2:   FASTQ R2 filename with barcodes (uncompressed or gzipped).
-  - fastq_R3:   FASTQ R3 filename (uncompressed or gzipped).
-  - fastq_output_prefix: Output prefix for FASTQ output file(s).
-  - interleaved:
-      - true:   Write one output FASTQ file with reads from R1 and R3 interleaved.
-      - false:  Write R1 and R2 output FASTQ file with reads from R1 and R3 respectively (default).
-  - add_barcode_in_comment:
-      - true:   Add barcode and barcode quality from R2 as read comment in SAM spec format
-                (for usage wtih: "bwa -C") (default).
-      - false:  Add barcode from R2 at the beginning of the read (for usage with bap/sinto).
-  - barcode_tags_or_separator:
-      - If add_barcode_in_comment = "true":
-          Specify barcode tag (2 characters) and barcode quality tag (2 characters)
-          (default: "CR_CY").
-      - If add_barcode_in_comment = "false":
-          Specify string which will be added between barcode name and the original read name
-          (default: "-").
-  - compress_fastq_cmd:
-      - Compression program to use for output FASTQ files:
-          - "bgzip":  'bgzip -@ 4 -l 6 -c'
-          - "pigz":   'pigz -p 4 -6 -c'  (default)
-          - "igzip":  'igzip -3 -c'  (very fast, low compression)
-          - "gzip":   'gzip -6 -c'
-          - "stdout":  Write uncompressed output to stdout.
-          - "-":       Write uncompressed output to stdout.
-          - "uncompressed":  Write uncompressed FASTQ files.
-          - full custom command
-
-        To change number of compression threads:
-          - export compress_fastq_threads="4"
-
-        To change compression level:
-          - export compress_fastq_level="6"
-```
+Most scripts print usage information when run without arguments.
 
 
+## Requirements
 
-### Examples
+Depending on the script, the following tools are needed:
 
-
-#### Input FASTQ files:
-
-
-Normal input FASTQ files:
-
-```
-test/barcode_10x_scatac_fastqs/input_R1.fastq:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 1:N:0:AGCACTGG
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 1:N:0:AGCACTGG
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 1:N:0:AGCACTGG
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 1:N:0:AGCACTGG
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-
-test/barcode_10x_scatac_fastqs/input_R2.fastq:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 2:N:0:AGCACTGG
-TAGGTCATCGCGCTGA
-+
-AAAAAEEEEEEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 2:N:0:AGCACTGG
-CAGACTTTCTGAACGT
-+
-AAABBBBEEEEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 2:N:0:AGCACTGG
-TAACCAAAGCCCATGC
-+
-AAAACCCCCCEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 2:N:0:AGCACTGG
-AGTGGCAGTTCTACGA
-+
-AAAADDDDDEEEEEEE
-
-test/barcode_10x_scatac_fastqs/input_R3.fastq:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 3:N:0:AGCACTGG
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 3:N:0:AGCACTGG
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 3:N:0:AGCACTGG
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 3:N:0:AGCACTGG
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+- **Bash scripts**:
+  - `bash`
+  - [`zstd`](https://github.com/facebook/zstd/)
+  - [`mawk`](https://invisible-island.net/mawk/)
+  - [`igzip`](https://github.com/intel/isa-l)
+  - [`pigz`](https://zlib.net/pigz/)
+  - `bgzip` ([HTSlib](https://github.com/samtools/htslib))
+  - [`samtools`](https://github.com/samtools/samtools)
+- **Codon scripts** (`*.codon`): [Codon](https://github.com/exaloop/codon) with the
+  [`seq`](https://github.com/exaloop/seq) plugin. The bash wrapper scripts run them with `codon run -plugin seq -release`
+  (override with the `CODON_RUN_CMD` environment variable).
+- **Python scripts**: Python 3 with (depending on the script) `numpy`, `pandas`,
+  `polars`, `pyarrow`, `pyBigWig`, `numba`, `scipy`, `matplotlib`,
+  `uncertainties` and `xopen`.
+- **Rust tools** (`rust/`): Rust toolchain; build with `cargo build --release` in the
+  `rust/` directory.
 
 
-R2 fastq file with barcode corrected read in FASTQ comment:
+## Overview
 
-```
-test/barcode_10x_scatac_fastqs/input_R2.with_corrected_bc.fastq:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 2:N:0:AGCACTGG CB:Z:TAGGTCATCGCGCTGA-1
-TAGGTCATCGCGCTGA
-+
-AAAAAEEEEEEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 2:N:0:AGCACTGG CB:Z:CAGACTTTCTGAACGT-1
-CAGACTTTCTGAACGT
-+
-AAABBBBEEEEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 2:N:0:AGCACTGG CB:Z:TAACCAAAGCCCATGC-1
-TAACCAAAGCCCATGC
-+
-AAAACCCCCCEEEEEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 2:N:0:AGCACTGG CB:Z:AGTGGCAGTTCTACGA-1
-AGTGGCAGTTCTACGA
-+
-AAAADDDDDEEEEEEE
-```
+- [Barcode extraction and correction](#barcode-extraction-and-correction)
+- [FASTQ manipulation](#fastq-manipulation)
+- [BAM processing](#bam-processing)
+- [Fragments files](#fragments-files)
+- [Quality control and statistics](#quality-control-and-statistics)
+- [Barcode multiplet detection (barcard)](#barcode-multiplet-detection-barcard)
+- [Rust tools](#rust-tools)
+- [Miscellaneous](#miscellaneous)
 
 
+## Barcode extraction and correction
 
-#### Write R1 and R2 FASTQ files with barcode tag CR and barcode quality tag CY in the FASTQ comment field.
+Directory: `barcode_extraction_and_correction/`
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true \
-    false \
-    true
-```
+Most technology specific scripts consist of a bash wrapper (`.sh`) and a Codon
+script (`.codon`) which does the actual work. Barcode correction scripts write,
+for each read, the read name with the raw barcode (`CR:Z:`), raw barcode quality
+(`CY:Z:`) and, if correctable, the corrected barcode (`CB:Z:`) as SAM tags
+(zstd compressed), together with a barcode correction statistics file.
 
-```
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true_R1.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
+### Barcode correction per technology
 
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true_R2.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+| Script | Technology | Description |
+|--------|------------|-------------|
+| `correct_barcode_from_fastq.{sh,codon}` | Generic (e.g. 10x) | Correct raw barcodes from an index 2 FASTQ file against a barcode whitelist. |
+| `extract_and_correct_hydrop_atac_barcode_from_fastq.{sh,codon}` | HyDrop ATAC | Extract the 3 x 10 bp HyDrop ATAC barcode parts from index 2 reads and correct them against the whitelist. |
+| `extract_and_correct_hydrop_rna_barcode_from_fastq.{sh,codon}` | HyDrop RNA | Extract the 3 x 10 bp HyDrop RNA barcode parts from read 1 and correct them against the whitelist. |
+| `extract_hydrop_atac_barcode_from_R2_fastq.sh` | HyDrop ATAC | Extract HyDrop ATAC barcodes from R2 reads and write a FASTQ file with only the barcode. |
+| `extract_and_correct_shareseq_barcode_from_fastq.{sh,codon}` | SHARE-seq (ATAC and RNA) | Extract the 3 x 8 bp SHARE-seq barcode parts from index 1 reads, check spacers, correct barcodes and report the barcode name as corrected barcode. |
+| `extract_and_correct_scalebio_atac_barcode_from_fastq.{sh,codon}` | ScaleBio ATAC | Correct the tagmentation barcode and 10x ATAC barcode from index 2 reads. |
+| `extract_and_correct_and_split_scalebio_atac_barcode_from_fastq.sh` | ScaleBio ATAC | Correct the tagmentation barcode and split read 1 and read 2 FASTQ files per tagmentation barcode. |
+| `extract_and_correct_biorad_barcode_from_fastq.{sh,codon}` | Bio-Rad ATAC (v2.1) | Extract barcodes and the ATAC part of the reads, correct barcodes and write new FASTQ files with barcode info in the comment field. |
+| `create_issaac_seq_barcode_fastq_for_star_solo.sh` + `extract_and_correct_issaac_seq_barcode_from_fastq.codon` | ISSAAC-seq | Create a corrected barcode FASTQ file (30 bp barcode + 10 bp UMI) for STARsolo. |
+| `create_scifi_rna_barcode_fastq_for_star_solo.sh` + `extract_and_correct_scifi_rna_barcode_from_fastq.codon` | scifi-RNA | Create a corrected barcode FASTQ file (13 bp RT barcode + 16 bp 10x ATAC barcode + 8 bp UMI) for STARsolo. |
+
+### Adding barcodes to reads
+
+| Script | Description |
+|--------|-------------|
+| `barcode_10x_scatac_fastqs.sh` | Add the cell barcode from R2 to each read in R1 and R3 of 10x scATAC FASTQ files, as a comment or in front of the read name. |
+| `add_corrected_barcode_to_read_name.sh` | Add raw barcode, raw barcode quality and corrected barcode (as SAM tags) to the read names (comment field) of scATAC R1 and R2 FASTQ files. |
+| `add_corrected_barcode_to_sam.sh` | Append corrected barcode SAM tags (`CR:Z:`, `CY:Z:`, `CB:Z:`) from a corrected barcode file to each record of a SAM file. |
+
+### Shared Codon library
+
+| File | Description |
+|------|-------------|
+| `barcode_extraction_and_correction/barcode_correction.codon` | Reading barcode whitelists (as set, list or barcode to name mapping) and barcode correction with up to 3 mismatches (quality-ordered, N-aware). |
+| `barcode_extraction_and_correction/utils.codon` | Helpers for reading (gzipped) files and extracting barcode sequence/quality from FASTQ records (with automatic reverse complementing of index 2 reads depending on the sequencer). |
 
 
+## FASTQ manipulation
 
-#### Write R1 and R2 FASTQ files with barcode tag CR and barcode quality tag CY and corrected CB tag (from R2 comment) in the FASTQ comment field.
+Directory: `fastq_manipulation/`
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.with_corrected_bc.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true_with_corrected_bc \
-    false \
-    true
-```
-
-```
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true_with_corrected_bc_R1.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA	CY:Z:AAAAAEEEEEEEEEEE	CB:Z:TAGGTCATCGCGCTGA-1
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT	CY:Z:AAABBBBEEEEEEEEE	CB:Z:CAGACTTTCTGAACGT-1
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC	CY:Z:AAAACCCCCCEEEEEE	CB:Z:TAACCAAAGCCCATGC-1
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA	CY:Z:AAAADDDDDEEEEEEE	CB:Z:AGTGGCAGTTCTACGA-1
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_true_with_corrected_bc_R2.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA	CY:Z:AAAAAEEEEEEEEEEE	CB:Z:TAGGTCATCGCGCTGA-1
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT	CY:Z:AAABBBBEEEEEEEEE	CB:Z:CAGACTTTCTGAACGT-1
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC	CY:Z:AAAACCCCCCEEEEEE	CB:Z:TAACCAAAGCCCATGC-1
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA	CY:Z:AAAADDDDDEEEEEEE	CB:Z:AGTGGCAGTTCTACGA-1
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+| Script | Description |
+|--------|-------------|
+| `sra_file_to_fastqs.sh` | Convert an SRA file to FASTQ files with original Illumina read names, human readable sample names and CellRanger compatible filenames. |
+| `extract_cb_umi_as_fastq_from_sra_file.sh` | Extract CB and UMI from the `LINKAGE_GROUP` field of SRA files (old 10x scRNA datasets) and write them as FASTQ. |
+| `fix_sra_fastq.sh` | Fix read names of FASTQ files generated with SRA Toolkit (use original Illumina read name if available). |
+| `fix_R2_read_10x_scATAC_and_10x_multiome_ATAC_fastq.sh` | Fix R2 reads for mixed 10x scATAC / 10x multiome ATAC demultiplexing runs (take the correct 16 bp barcode). |
+| `fix_scalebio_atac_fastqs.sh` | Fix ScaleBio ATAC R2 and R3 reads after standard demultiplexing so R2 contains the barcodes and R3 the second ATAC read. |
+| `split_scalebio_atac_fastqs.sh` | Split ScaleBio ATAC R1/R2 FASTQ files and corrected barcode file per tagmentation barcode. |
+| `limit_aviti_fastq_to_max_q40.sh` | Cap AVITI FASTQ quality scores at Q40 (needed for CellRanger/CellRanger ATAC/ARC). |
+| `fastq_subset.sh` | Get the first X reads from a FASTQ file. |
+| `filter_fastq_by_read_names.sh` | Filter a FASTQ file by a list of read names. |
 
 
+## BAM processing
 
-#### Write interleaved FASTQ file with barcode tag CR and barcode quality tag CY in the FASTQ comment field.
+| Script | Description |
+|--------|-------------|
+| `mark_or_remove_duplicates_per_barcode.sh` | Mark or remove duplicate reads per cell barcode. |
+| `subset_bam_per_cb.sh` | Subset a BAM file per cell barcode. |
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R{1,2,3}.fastq \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    est/barcode_10x_scatac_fastqs/output_interleaved_true_add_barcode_in_comment_true \
-    true \
-    true
-```
-
-```
-test/barcode_10x_scatac_fastqs/output_interleaved_true_add_barcode_in_comment_true_interleaved.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+See also the [Rust tools](#rust-tools) for updating cell barcodes, splitting BAM
+files per cluster and creating per sample ParseBio BAM files.
 
 
+## Fragments files
 
-#### Write R1 and R2 FASTQ files with barcode added in front of the read name (separated with a "_").
+| Script | Description |
+|--------|-------------|
+| `fragments_to_cut_sites.sh` | Convert a fragments file to a cut sites file. |
+| `fragments_to_bw.py` | Calculate genome coverage of fragments and write it to a bigWig file. |
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_false_with_bc_read_name_sep_underscore \
-    false \
-    false \
-    "_"
-```
-
-```
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_false_with_bc_read_name_sep_underscore_R1.fastq.gz:
-@TAGGTCATCGCGCTGA_A00305:151:HL7Y5DRXX:1:2101:2682:1094
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@CAGACTTTCTGAACGT_A00305:151:HL7Y5DRXX:1:2101:3766:1094
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@TAACCAAAGCCCATGC_A00305:151:HL7Y5DRXX:1:2101:3893:1094
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@AGTGGCAGTTCTACGA_A00305:151:HL7Y5DRXX:1:2101:4327:1094
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-
-test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_false_with_bc_read_name_sep_underscore_R2.fastq.gz:
-@TAGGTCATCGCGCTGA_A00305:151:HL7Y5DRXX:1:2101:2682:1094
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@CAGACTTTCTGAACGT_A00305:151:HL7Y5DRXX:1:2101:3766:1094
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@TAACCAAAGCCCATGC_A00305:151:HL7Y5DRXX:1:2101:3893:1094
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@AGTGGCAGTTCTACGA_A00305:151:HL7Y5DRXX:1:2101:4327:1094
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+See also `create_fragments_file` in the [Rust tools](#rust-tools) for creating
+fragments files from BAM files.
 
 
+## Quality control and statistics
 
-#### Write interleaved FASTQ file with barcode tag XX and barcode quality tag YY in the FASTQ comment field.
-
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R{1,2,3}.fastq \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_true_add_barcode_in_comment_true_with_bc_tag_XX_and_bc_qual_tag_YY \
-    true \
-    true \
-    XX_YY
-```
-
-```
-test/barcode_10x_scatac_fastqs/output_interleaved_true_add_barcode_in_comment_true_with_bc_tag_XX_and_bc_qual_tag_YY_interleaved.fastq.gz:
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 XX:Z:TAGGTCATCGCGCTGA    YY:Z:AAAAAEEEEEEEEEEE
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 XX:Z:TAGGTCATCGCGCTGA    YY:Z:AAAAAEEEEEEEEEEE
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 XX:Z:CAGACTTTCTGAACGT    YY:Z:AAABBBBEEEEEEEEE
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 XX:Z:CAGACTTTCTGAACGT    YY:Z:AAABBBBEEEEEEEEE
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 XX:Z:TAACCAAAGCCCATGC    YY:Z:AAAACCCCCCEEEEEE
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 XX:Z:TAACCAAAGCCCATGC    YY:Z:AAAACCCCCCEEEEEE
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 XX:Z:AGTGGCAGTTCTACGA    YY:Z:AAAADDDDDEEEEEEE
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 XX:Z:AGTGGCAGTTCTACGA    YY:Z:AAAADDDDDEEEEEEE
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+| Script | Description |
+|--------|-------------|
+| `mapping_stats.sh` | Get mapping statistics from a BAM file (samtools stats, uniquely/confidently mapped reads, fragment reads, ...). |
+| `calculate_saturation_from_fragments.py` | Infer scATAC sequencing saturation by subsampling a fragments file. |
+| `calculate_saturation_10x_samples.py` | Infer sequencing saturation of 10x scATAC/scRNA samples. |
+| `filter_star_solo_raw_count_matrix.py` | Filter STARsolo raw count matrix files and only keep cell barcodes which appear at least once. |
 
 
+## Barcode multiplet detection (barcard)
 
-#### Write interleaved FASTQ file to stdout (will always be interleaved) with barcode tag CR and barcode quality tag CR in the FASTQ comment field.
+Directory: `barcard/`
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_true_add_barcode_in_comment_true_not_used_as_writes_to_stdout \
-    true \
-    true \
-    CR_CY \
-    stdout
-```
-
-```
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@A00305:151:HL7Y5DRXX:1:2101:2682:1094 CR:Z:TAGGTCATCGCGCTGA    CY:Z:AAAAAEEEEEEEEEEE
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@A00305:151:HL7Y5DRXX:1:2101:3766:1094 CR:Z:CAGACTTTCTGAACGT    CY:Z:AAABBBBEEEEEEEEE
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@A00305:151:HL7Y5DRXX:1:2101:3893:1094 CR:Z:TAACCAAAGCCCATGC    CY:Z:AAAACCCCCCEEEEEE
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-@A00305:151:HL7Y5DRXX:1:2101:4327:1094 CR:Z:AGTGGCAGTTCTACGA    CY:Z:AAAADDDDDEEEEEEE
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+| Script | Description |
+|--------|-------------|
+| `calculate_jaccard_index_cbs.py` | Calculate the Jaccard index for cell barcode pairs based on their common fragments. |
+| `calculate_jaccard_index_cbs_10x_compare.py` | Calculate the Jaccard index between PUMATAC and CellRanger ARC fragments files for selected cell barcodes. |
+| `merge_cbs_over_jaccard_index_threshold.py` | Merge cell barcodes with a Jaccard index above a precalculated threshold. |
 
 
+## Rust tools
 
-#### Write interleaved FASTQ file to stdout (will always be interleaved) with barcode added in front of the read name (separated with a "-").
+Directory: `rust/` (build with `cargo build --release`, binaries end up in
+`rust/target/release/`).
 
-```bash
-./barcode_10x_scatac_fastqs.sh \
-    test/barcode_10x_scatac_fastqs/input_R1.fastq \
-    test/barcode_10x_scatac_fastqs/input_R2.fastq \
-    test/barcode_10x_scatac_fastqs/input_R3.fastq \
-    test/barcode_10x_scatac_fastqs/output_interleaved_false_add_barcode_in_comment_false_with_bc_read_name_sep_dask_not_used_as_writes_to_stdout \
-    true \
-    false \
-    '-' \
-    stdout
-```
+| Binary | Description |
+|--------|-------------|
+| `bam_update_cell_barcode` | Update cell barcodes in a BAM file. |
+| `create_fragments_file` | Create a fragments file from a BAM file. |
+| `create_fragments_file_htslib` | Create a fragments file from a BAM file (rust-htslib based version). |
+| `create_parsebio_per_sample_bams` | Create per sample BAM files from ParseBio sublibrary BAM files. |
+| `split_bams_per_cluster` | Split BAM files in per cluster BAM files based on cell barcodes. |
+| `split_bams_per_cluster_htslib` | Split (multiple) BAM files in per cluster BAM files based on a list of cell barcodes per cluster (rust-htslib based, multithreaded, with optional per strand output). |
+| `fastq_count` | Count the number of reads in FASTQ files (in parallel). |
 
-```
-@TAGGTCATCGCGCTGA-A00305:151:HL7Y5DRXX:1:2101:2682:1094
-GGTAAACACAATCTTACCCCACATCTTTACTTGGGTTTGACTTATAATA
-+
-AAAAA#EEEEEEEEEEEEEEEEEEEEEEEEEEEDDDDCCCCCCCCCCCC
-@TAGGTCATCGCGCTGA-A00305:151:HL7Y5DRXX:1:2101:2682:1094
-ACCATCTTCTTAGAGGGTCACCAGGCATTGGATCAGGGCCACCCTAAT
-+
-AAAAAEAEEE/E<EEE<EEEAA/EEEEEEEEEE<EEEEEAEAEEEE<E
-@CAGACTTTCTGAACGT-A00305:151:HL7Y5DRXX:1:2101:3766:1094
-GTGTGATACCTCCTCTGTCTCTGTCTCTCATCCTCCTCCTCCAGCCATG
-+
-AAAAAEAEEEEE/<AEEEEAEEEEEEEEAEEE/EEEE/EEEEEE/AAEE
-@CAGACTTTCTGAACGT-A00305:151:HL7Y5DRXX:1:2101:3766:1094
-AGCTCAATGAGGGCAAAGATAATGTCTACCTTATTCATTCCTGAGTCC
-+
-A/AAA6AEAEEEE<EAEAEEEEE6E66/EEAEEEEE<E/EAA/E/<EE
-@TAACCAAAGCCCATGC-A00305:151:HL7Y5DRXX:1:2101:3893:1094
-ACTATATATAGTCCCTTGGAAATTGGTAGGATAGAGACCTGTCTCTTAT
-+
-AAAAAAEEEEEEEEEEAEEEEEEEEEEEEEAEEEEEEEAAEEEEEAEEE
-@TAACCAAAGCCCATGC-A00305:151:HL7Y5DRXX:1:2101:3893:1094
-GTCTCTATCCTACCAATTTCCAAGGGACTATATATAGTCTGTCTCTTA
-+
-AAAAAEEEEEE/EEE<EEAEEAEE/EEEAAEEEEE/EEEEA/EE<EEE
-@AGTGGCAGTTCTACGA-A00305:151:HL7Y5DRXX:1:2101:4327:1094
-TGCCAGGAATAATTTTTCAAGAGAATCTGGATTCTGATTTGCAATCTGG
-+
-AAAAA/EAEEA<EA<A/6EE//EA<EEEA<EAEEE/E/EAAEEEE<<<E
-@AGTGGCAGTTCTACGA-A00305:151:HL7Y5DRXX:1:2101:4327:1094
-TGTCCCTTTTGGGGCCACTAATTATGACAAACTGGAAGCCAGGGTATC
-+
-AAAAAEEE/EAEAEEEE<AEEEE/EEA/A/A/AAEEEEEEEAEE<EEE
-```
+
+## Miscellaneous
+
+| Script | Description |
+|--------|-------------|
+| `run_codon_seq_script.sh` | Run a Codon script that requires the `seq` plugin (`codon run -plugin seq -release`). |
