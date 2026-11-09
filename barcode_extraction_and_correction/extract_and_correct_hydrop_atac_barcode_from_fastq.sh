@@ -48,6 +48,8 @@ extract_and_correct_hydrop_atac_barcode_from_fastq () {
         printf 'Arguments:\n';
         printf '    hydrop_atac_bc_whitelist_file:\n';
         printf '        File with HyDrop ATAC barcode whitelist to use to correct raw barcode sequences.\n';
+        printf '        TSV file without header with 4 columns: full barcode (30bp),\n';
+        printf '        barcode part 1 (10bp), barcode part 2 (10bp) and barcode part 3 (10bp).\n';
         printf '    fastq_with_raw_bc_file:\n';
         printf '        FASTQ index 2 file with raw barcode reads to correct.\n';
         printf '    corrected_bc_file:\n';
@@ -89,34 +91,62 @@ extract_and_correct_hydrop_atac_barcode_from_fastq () {
     fi
 
 
-    local first_barcode='';
+    local first_line='';
 
-    # Read first barcode line from barcode whitelist file.
+    # Read first line from barcode whitelist file.
     if [ "${hydrop_atac_bc_whitelist_filename%.gz}" == "${hydrop_atac_bc_whitelist_filename}" ] ; then
         # Uncompressed file.
-        read -r first_barcode < "${hydrop_atac_bc_whitelist_filename}";
+        read -r first_line < "${hydrop_atac_bc_whitelist_filename}";
     else
         # Unset pipefail.
         set +o pipefail
 
         # Gzip compressed file.
-        first_barcode=$(gzip -c -d "${hydrop_atac_bc_whitelist_filename}" | head -n 1);
+        first_line=$(gzip -c -d "${hydrop_atac_bc_whitelist_filename}" | head -n 1);
 
         # Set pipefail.
         set -o pipefail
     fi
 
-    # Only get the first barcode of the first line in case there are multiple columns like in HyDrop barcode files.
-    first_barcode="${first_barcode%%$'\t'*}";
+    # Split first line in columns:
+    #   1) full barcode (30bp), 2) barcode part 1 (10bp), 3) barcode part 2 (10bp)
+    #   and 4) barcode part 3 (10bp).
+    local -a columns;
+    IFS=$'\t' read -r -a columns <<< "${first_line}";
 
-    # Get length of first barcode.
-    local -i bc_length="${#first_barcode}";
-
-    # Check if the first barcode is not empty and only contains ACGT and no other characters.
-    if [[ ${bc_length} -eq 0 || "${first_barcode}" != "${first_barcode//[^ACGT]/}" ]] ; then
-        printf 'Error: The first line of "%s" does not contain a valid barcode.\n' "${hydrop_atac_bc_whitelist_filename}";
+    if [ ${#columns[@]} -lt 4 ] ; then
+        printf 'Error: The first line of "%s" does not contain 4 columns.\n' "${hydrop_atac_bc_whitelist_filename}" >&2;
         return 1;
     fi
+
+    local -i column_idx;
+    local -i expected_bc_length;
+    local barcode='';
+
+    # Check if the full barcode (column 1) is 30bp and the barcode parts (column 2, 3
+    # and 4) are 10bp and only contain ACGT and no other characters.
+    for column_idx in 0 1 2 3 ; do
+        case "${column_idx}" in
+            0)
+                # Full barcode.
+                expected_bc_length=30;;
+            *)
+                # Barcode parts.
+                expected_bc_length=10;;
+        esac
+
+        barcode="${columns[${column_idx}]}";
+
+        if [[ ${#barcode} -ne ${expected_bc_length} || "${barcode}" != "${barcode//[^ACGT]/}" ]] ; then
+            printf 'Error: Column %d of the first line of "%s" does not contain a valid %dbp barcode: "%s".\n' \
+                $((column_idx + 1)) \
+                "${hydrop_atac_bc_whitelist_filename}" \
+                ${expected_bc_length} \
+                "${barcode}" \
+                >&2;
+            return 1;
+        fi
+    done
 
     # Get script dir.
     local script_dir="$(cd $(dirname "${BASH_SOURCE}") && pwd)";
